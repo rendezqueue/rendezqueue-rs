@@ -1,5 +1,5 @@
 //! Volatile PlySwap core; synchronous HTTP adapters add cache expiration.
-//! No automatic retry, authentication or durable application effects.
+//! [`RendezqueueClient`] drives discovery, polling, and retry automatically.
 mod client;
 pub mod http;
 mod keyed;
@@ -56,6 +56,9 @@ pub enum Outcome {
     Reject,
     Ok(Reply),
 }
+
+mod managed;
+pub use managed::RendezqueueClient;
 
 mod ordered;
 mod ordered_policy;

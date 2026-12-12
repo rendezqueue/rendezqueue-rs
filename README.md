@@ -1,6 +1,6 @@
 # rendezqueue-rs
 
-A Rust PlySwap rendezvous exchange library and HTTP server. It includes a volatile server, retained clients and a synchronous network transport—not naive TrySwap compatibility.
+A Rust PlySwap rendezvous exchange library with an HTTP server and retained clients.
 
 ```sh
 cargo run -- serve                     # loopback, port 15050; 20s cache TTL
@@ -9,13 +9,34 @@ cargo run -- serve --ttl 60    # optional server-side inactivity TTL
 cargo run --example http_exchange      # two clients exchange greetings over HTTP
 ```
 
+## Managed HTTP client
+
+Run two copies against the local server, using the same fresh room.
+
+```rust
+use rendezqueue::RendezqueueClient;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = "http://127.0.0.1:15050/";
+    let mut client = RendezqueueClient::new(url, "postcards", "blue")?;
+    client.send(b"hello".to_vec())?;
+    println!("Peer sent: {:?}", client.recv().await?);
+    client.close().await?;
+    Ok(())
+}
+```
+
+## Lower-level APIs
+
 The library exposes transport-free `Client`, vector-reference `Server`, and
 XID-indexed `OrderedServer`. `http::HttpServer` uses `OrderedServer` with a
 separate expiry queue and per-room locks. Both cores use `self_xid`, `peer_xid`,
 `next_xid`, `values`; optional XIDs use empty byte vectors for absence.
 `run()` uses four scoped request workers; incremental background cleanup skips
-busy rooms without locking the whole registry through protocol execution. Callers drive
-attempts explicitly; there is no automatic retry loop. See [HTTP.md](doc/HTTP.md) for the wire contract and network limits.
+busy rooms without locking the whole registry through protocol execution.
+To control individual attempts and retries yourself, use
+`http::HttpClient`. See [HTTP](doc/HTTP.md) for polling.
 
 ## Development
 

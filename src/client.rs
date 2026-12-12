@@ -37,12 +37,12 @@ pub struct Client {
     namespace: Bytes,
     generation: u64,
     next_attempt: u64,
-    peer_xid: Bytes,
+    pub(crate) peer_xid: Bytes,
     batch: Option<Vec<Bytes>>,
     queued: Vec<Bytes>,
     previous: Option<Request>,
     active: Option<Packet>,
-    received: Vec<Bytes>,
+    pub(crate) received: Vec<Bytes>,
     current_cached: bool,
     previous_cached: bool,
 }
@@ -69,6 +69,10 @@ impl Client {
         let mut id = self.namespace.clone();
         id.extend_from_slice(&generation.to_be_bytes());
         id
+    }
+
+    pub(crate) fn can_publish(&self) -> bool {
+        !self.peer_xid.is_empty() && self.batch.is_none() && !self.queued.is_empty()
     }
 
     pub fn generation(&self) -> u64 {
@@ -160,7 +164,7 @@ impl Client {
         let next_attempt = self.next_attempt.checked_add(1).ok_or(Exhausted)?;
         if mode == Mode::Current {
             self.generation.checked_add(1).ok_or(Exhausted)?;
-            if !self.peer_xid.is_empty() && self.batch.is_none() && !self.queued.is_empty() {
+            if self.can_publish() {
                 self.batch = Some(std::mem::take(&mut self.queued));
                 self.current_cached = false;
             }

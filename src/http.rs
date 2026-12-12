@@ -6,7 +6,9 @@ mod expiry_tests;
 mod reaper;
 mod workers;
 
-use crate::{Bytes, Client, Exhausted, Mode, Outcome, Request, server::expiry::Rooms, wire};
+use crate::{
+    Bytes, Client, Exhausted, Mode, Outcome, Packet, Request, server::expiry::Rooms, wire,
+};
 use reaper::Reaper;
 use std::{
     fmt,
@@ -410,6 +412,19 @@ impl HttpClient {
     /// Exactly one caller-requested attempt. None is a disabled send, not a queued
     /// future action. All errors retain input; uncertain failures are not Reject.
     pub fn step(&mut self, mode: Mode) -> Result<Option<Outcome>, ExchangeError> {
+        Ok(self.attempt(mode)?.map(|(_, outcome)| outcome))
+    }
+
+    /// Drain delivered values without retaining a growing receive history.
+    /// Check the generation separately to distinguish completed EMPTY from idle.
+    pub fn take_received(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.core.received)
+    }
+
+    pub(crate) fn attempt(
+        &mut self,
+        mode: Mode,
+    ) -> Result<Option<(Packet, Outcome)>, ExchangeError> {
         let Some(packet) = self.core.send(mode).map_err(ExchangeError::Exhausted)? else {
             return Ok(None);
         };
@@ -418,7 +433,7 @@ impl HttpClient {
                 self.core
                     .accept(&packet, &outcome)
                     .map_err(ExchangeError::Exhausted)?;
-                Ok(Some(outcome))
+                Ok(Some((packet, outcome)))
             }
             Err(error) => {
                 self.core.timeout();

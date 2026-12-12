@@ -296,6 +296,60 @@ fn opening(request: &Request) -> Vec<u8> {
     )
 }
 
+#[tokio::test]
+async fn managed_http_repairs_a_missed_reference_and_retries_the_frozen_full() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.server_addr());
+    let mut client = rendezqueue::RendezqueueClient::with_poll_interval(
+        &url,
+        "test",
+        "a",
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    client.send(vec![42]).unwrap();
+    let worker = thread::spawn(move || {
+        let next = || {
+            let mut req = server.recv_timeout(WAIT).unwrap().expect("missing POST");
+            let packet = read_request(&mut req);
+            (req, packet)
+        };
+        let (req, open) = next();
+        respond(req, 200, &opening(&open));
+        let (req, full) = next();
+        assert_eq!(full.values, [vec![42]]);
+        let mut reply = KeyedReply {
+            room: b"test".to_vec(),
+            reply: Reply {
+                self_xid: full.self_xid.clone(),
+                ..Reply::default()
+            },
+        };
+        respond(req, 200, &wire::encode_response(&reply, 7));
+        let (req, reference) = next();
+        assert!(reference.is_reference());
+        respond(req, 409, wire::REJECTION);
+        let (req, repair) = next();
+        assert_eq!(repair, full);
+        respond(req, 503, b"");
+        let (req, retry) = next();
+        assert_eq!(retry, full);
+        reply.reply.next_xid = b"successor".to_vec();
+        reply.reply.values = vec![vec![0, 255], vec![]];
+        respond(req, 200, &wire::encode_response(&reply, 7));
+        let (req, successor) = next();
+        assert_eq!(successor.self_xid, full.next_xid);
+        respond(req, 400, b"");
+    });
+    tokio::time::timeout(WAIT, async {
+        assert_eq!(client.recv().await.unwrap(), [vec![0, 255], vec![]]);
+        assert!(client.recv().await.unwrap_err().to_string().contains("400"));
+    })
+    .await
+    .unwrap();
+    worker.join().unwrap();
+}
+
 #[test]
 fn wrong_response_key_is_rejected_even_with_a_matching_sid() {
     let (url, worker) = fake(4, |i, mut raw| {

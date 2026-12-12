@@ -1,6 +1,7 @@
 test = [
     { name = "core", path = "test/core.rs" },
     { name = "scenario", path = "test/scenario.rs" },
+    { name = "managed", path = "test/managed.rs" },
     { name = "network", path = "test/network.rs" },
     { name = "wire", path = "test/wire.rs" },
     { name = "idle", path = "test/idle.rs" },
@@ -26,9 +27,11 @@ autoexamples = false
 
 [dependencies]
 base64 = "0.23.1"
+getrandom = "0.4"
 hashlink = "=0.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiny_http = "0.12.0"
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 sxpb = { git = "https://github.com/sxproto/sxpb-rs", rev = "3d362ed3518b17e29ed9d67e80c6f23d6384dfc4" }

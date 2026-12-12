@@ -16,13 +16,14 @@ updated Lean source pair explicitly.
   XID vectors mean absence. Empty self is rejected before core/cache mutation.
   An empty payload element is real data, not an empty batch.
 - Each client namespace must be globally fresh for its channel and never reused
-  after state loss. IDs append an eight-byte big-endian generation. There is no
-  random allocator, authentication or restart recovery. Do not run clones of one
+  after state loss. IDs append an eight-byte big-endian generation. The managed client
+  adds a random 128-bit suffix to the hue to form its namespace; low-level callers
+  supply their own. There is no authentication or restart recovery. Do not run clones of one
   client as independent peers.
 - Generations and local attempt counters are checked u64 values. Exhaustion
   returns `Exhausted`, never wraps. Attempts are correlation state, not wire fields.
 - One ACTIVE request per client is allowed. Timeout clears ACTIVE, not traffic.
-  Callers drive sends, retries and callback delivery explicitly.
+  The managed driver or a low-level caller schedules sends and retries.
 - Previous requests, frozen batches and queued tails are real retained memory.
   Callback reference resolution uses only that memory. Previous callbacks cannot
   append output or advance generation.
@@ -34,8 +35,8 @@ updated Lean source pair explicitly.
   processing. Transport errors retain input and clear only ACTIVE; they are not
   synthetic protocol rejections. See [HTTP_CONCURRENCY.md](HTTP_CONCURRENCY.md).
 
-No naive TrySwap compatibility, automatic scheduling, production identity
-provisioning, restart-safe SDK lifecycle or external-effect exactly-once guarantee
+No naive TrySwap compatibility, production identity provisioning,
+restart-safe SDK lifecycle or external-effect exactly-once guarantee
 is included. Routing uses `/` with a JSON/query room and isolated room
 state, never protocol sniffing. The HTTP envelope's `b64` bitmap selects byte-string
 encoding; room and flags are outside the pure protocol request. Inbound TLS, authentication and slow-client protection
