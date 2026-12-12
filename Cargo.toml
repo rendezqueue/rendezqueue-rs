@@ -1,3 +1,18 @@
+test = [
+    { name = "core", path = "test/core.rs" },
+    { name = "scenario", path = "test/scenario.rs" },
+    { name = "network", path = "test/network.rs" },
+    { name = "wire", path = "test/wire.rs" },
+    { name = "idle", path = "test/idle.rs" },
+    { name = "performance_report", path = "test/performance/report.rs" },
+]
+
+example = [
+    { name = "exchange", path = "example/exchange.rs" },
+    { name = "http_exchange", path = "example/http_exchange.rs" },
+    { name = "http_benchmark", path = "test/performance/http.rs" },
+]
+
 [package]
 name = "rendezqueue"
 version = "0.1.0"
@@ -17,40 +32,3 @@ serde_json = "1.0.154"
 tiny_http = "0.12.0"
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 sxpb = { git = "https://github.com/sxproto/sxpb-rs", rev = "3d362ed3518b17e29ed9d67e80c6f23d6384dfc4" }
-
-[[test]]
-name = "core"
-path = "test/core.rs"
-
-[[test]]
-name = "scenario"
-path = "test/scenario.rs"
-
-[[test]]
-name = "network"
-path = "test/network.rs"
-
-[[test]]
-name = "wire"
-path = "test/wire.rs"
-
-[[test]]
-name = "idle"
-path = "test/idle.rs"
-
-[[test]]
-name = "performance_report"
-path = "test/performance/report.rs"
-
-[[example]]
-name = "exchange"
-path = "example/exchange.rs"
-
-[[example]]
-name = "http_exchange"
-path = "example/http_exchange.rs"
-
-[[example]]
-name = "http_benchmark"
-path = "test/performance/http.rs"
-
