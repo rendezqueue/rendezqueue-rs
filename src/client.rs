@@ -71,14 +71,8 @@ impl Client {
         id
     }
 
-    pub(crate) fn self_id(&self) -> Bytes {
-        self.id(self.generation)
-    }
-
-    /// WS immediately emits a FULL after a completion. Reserve its attempt and
-    /// leave a successor for the new current before mutating the generation.
+    /// Leave room for a successor before rotating and publishing again.
     pub(crate) fn check_ws_followup(&self) -> Result<(), Exhausted> {
-        self.next_attempt.checked_add(1).ok_or(Exhausted)?;
         self.generation.checked_add(2).ok_or(Exhausted)?;
         Ok(())
     }
@@ -165,15 +159,16 @@ impl Client {
         }
     }
 
-    pub fn send(&mut self, mode: Mode) -> Result<Option<Packet>, Exhausted> {
-        self.issue(mode, true)
+    pub(crate) fn prepare_current(&mut self) -> Result<Request, Exhausted> {
+        self.generation.checked_add(1).ok_or(Exhausted)?;
+        if self.can_publish() {
+            self.batch = Some(std::mem::take(&mut self.queued));
+            self.current_cached = false;
+        }
+        self.current()
     }
 
-    pub(crate) fn issue(
-        &mut self,
-        mode: Mode,
-        allow_reference: bool,
-    ) -> Result<Option<Packet>, Exhausted> {
+    pub fn send(&mut self, mode: Mode) -> Result<Option<Packet>, Exhausted> {
         if self.active.is_some() {
             return Ok(None);
         }
@@ -182,20 +177,12 @@ impl Client {
         }
         // Check finite bounds before mutating retained storage.
         let next_attempt = self.next_attempt.checked_add(1).ok_or(Exhausted)?;
-        if mode == Mode::Current {
-            self.generation.checked_add(1).ok_or(Exhausted)?;
-            if self.can_publish() {
-                self.batch = Some(std::mem::take(&mut self.queued));
-                self.current_cached = false;
-            }
-        }
         let mut r = match mode {
-            Mode::Current => self.current()?,
+            Mode::Current => self.prepare_current()?,
             Mode::Previous => self.previous.clone().expect("checked previous"),
         };
         if let Some(slot) = self.slot(&r)? {
-            if allow_reference && self.hint(slot) && !r.values.is_empty() && !r.peer_xid.is_empty()
-            {
+            if self.hint(slot) && !r.values.is_empty() && !r.peer_xid.is_empty() {
                 r.peer_xid.clear();
                 r.values.clear();
             }
@@ -247,7 +234,9 @@ impl Client {
         }
         if r.peer_xid.is_empty() {
             if let Outcome::Ok(reply) = outcome {
-                self.observe(&r, reply)?;
+                if r == self.current()? {
+                    self.observe(reply)?;
+                }
             }
             return Ok(());
         }
@@ -268,8 +257,7 @@ impl Client {
                 if !packet.request.values.is_empty() {
                     self.set_hint(slot, true);
                 }
-                if matches!(slot, Slot::Current)
-                    && self.observe(&r, reply)? == Some(Observed::Complete)
+                if matches!(slot, Slot::Current) && self.observe(reply)? == Some(Observed::Complete)
                 {
                     self.received.extend(reply.values.iter().cloned());
                 }
@@ -278,14 +266,11 @@ impl Client {
         Ok(())
     }
 
-    /// Advance from a validated observation of the current FULL, never from an
-    /// unreceipted packet. Used by both HTTP acceptance and the retained WS session.
-    pub(crate) fn observe(
-        &mut self,
-        r: &Request,
-        reply: &Reply,
-    ) -> Result<Option<Observed>, Exhausted> {
-        if self.active.is_some() || reply.self_xid != r.self_xid || *r != self.current()? {
+    /// Apply a decoded observation to the retained generation, independent of
+    /// which publication triggered it. Only HTTP acceptance updates cache hints.
+    pub(crate) fn observe(&mut self, reply: &Reply) -> Result<Option<Observed>, Exhausted> {
+        let r = self.current()?;
+        if self.active.is_some() || reply.self_xid != r.self_xid {
             return Ok(None);
         }
         if r.peer_xid.is_empty() {
@@ -307,7 +292,7 @@ impl Client {
                 self.batch = None;
                 self.previous = Some(Request {
                     next_xid: next,
-                    ..r.clone()
+                    ..r
                 });
                 self.previous_cached = self.current_cached;
                 self.current_cached = false;

@@ -19,7 +19,7 @@ fn frame(v: Value) -> Message {
 }
 
 #[tokio::test]
-async fn lost_receipt_after_crossed_push_replays_full() {
+async fn crossed_push_delivers_before_reconnect_and_replays_full() {
     use rendezqueue::websocket::WsClient;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
@@ -32,39 +32,30 @@ async fn lost_receipt_after_crossed_push_replays_full() {
         let mut first = accept().await;
         let opening = read(&mut first).await;
         let mut reply = opening.clone();
-        first.send(frame(opening.clone())).await.unwrap();
         reply["peer"] = json!(encode_bytes(b"b"));
         first.send(frame(reply)).await.unwrap();
         let idle = read(&mut first).await;
         assert!(idle.get("values").is_none());
-        first.send(frame(opening.clone())).await.unwrap();
         let full = read(&mut first).await;
         assert_eq!(full["values"], json!([encode_bytes(&[255])]));
         let mut crossed = opening.clone();
         crossed["next"] = json!(encode_bytes(b"B"));
         crossed["values"] = json!(["", encode_bytes(&[0, 255])]);
         first.send(frame(crossed.clone())).await.unwrap();
-        first.close(None).await.unwrap(); // No receipt for the FULL.
+        drop(first);
         let mut second = accept().await;
         assert_eq!(read(&mut second).await, full);
-        second.send(frame(opening)).await.unwrap();
-        second.send(frame(crossed.clone())).await.unwrap();
-        second.send(frame(crossed)).await.unwrap();
         assert_eq!(read(&mut second).await["self"], full["next"]);
+        second.send(frame(crossed)).await.unwrap();
     };
     let client = async {
         let mut c = WsClient::new(b"test".to_vec(), &endpoint, b"r".to_vec()).unwrap();
         c.connect().await.unwrap();
-        for _ in 0..3 {
-            assert!(c.step().await.unwrap().is_none());
-        }
+        assert!(c.step().await.unwrap().is_none());
         c.enqueue(vec![255]).unwrap();
-        assert!(c.step().await.unwrap().is_none());
-        assert!(c.step().await.is_err());
-        assert_eq!(c.generation(), 0);
-        c.connect().await.unwrap();
-        assert!(c.step().await.unwrap().is_none());
         assert_eq!(c.step().await.unwrap(), Some(vec![vec![], vec![0, 255]]));
+        assert_eq!(c.generation(), 1);
+        c.connect().await.unwrap();
         assert!(c.step().await.unwrap().is_none());
         assert_eq!(c.generation(), 1);
     };
@@ -76,7 +67,7 @@ async fn lost_receipt_after_crossed_push_replays_full() {
 }
 
 #[tokio::test]
-async fn managed_socket_replays_after_a_lost_receipt_and_fences_old_pushes() {
+async fn managed_socket_replays_on_disconnect_and_ignores_duplicate_pushes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/", listener.local_addr().unwrap());
     let mut client = rendezqueue::RendezqueueClient::with_poll_interval(
@@ -93,13 +84,11 @@ async fn managed_socket_replays_after_a_lost_receipt_and_fences_old_pushes() {
                 .unwrap()
         };
         let mut first = accept().await;
-        let receipt = read(&mut first).await;
-        let mut discovery = receipt.clone();
+        let opening = read(&mut first).await;
+        let mut discovery = opening.clone();
         discovery["peer"] = json!(encode_bytes(b"peer"));
-        first.send(frame(receipt.clone())).await.unwrap();
         first.send(frame(discovery)).await.unwrap();
         assert!(read(&mut first).await.get("values").is_none());
-        first.send(frame(receipt.clone())).await.unwrap();
 
         // Poll and cancel recv before sending. The background read must survive.
         tokio::select! {
@@ -110,15 +99,13 @@ async fn managed_socket_replays_after_a_lost_receipt_and_fences_old_pushes() {
         client.send(vec![255]).unwrap();
         let full = read(&mut first).await;
         assert_eq!(full["values"], json!([encode_bytes(&[255])]));
-        let mut push = receipt.clone();
+        let mut push = opening;
         push["next"] = json!(encode_bytes(b"successor"));
         push["values"] = json!([""]);
-        first.send(frame(push.clone())).await.unwrap();
         drop(first);
 
         let mut second = accept().await;
         assert_eq!(read(&mut second).await, full);
-        second.send(frame(receipt)).await.unwrap();
         second.send(frame(push.clone())).await.unwrap();
         second.send(frame(push)).await.unwrap();
         assert_eq!(read(&mut second).await["self"], full["next"]);
@@ -143,7 +130,7 @@ async fn managed_socket_replays_after_a_lost_receipt_and_fences_old_pushes() {
 }
 
 #[tokio::test]
-async fn crossed_http_publication_precedes_new_socket_receipt() {
+async fn crossed_http_push_and_immediate_response_keep_their_own_encodings() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut server = HttpServer::bind("127.0.0.1:0").unwrap();
         let http = HttpTransport::new(
@@ -158,11 +145,11 @@ async fn crossed_http_publication_precedes_new_socket_receipt() {
             server
         });
         let (mut ws, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
-        let receipt = json!({"room":"r","self":"a"});
+        let idle = json!({"room":"r","self":"a"});
         ws.send(frame(json!({"room":"r","self":"a","peer":"b"})))
             .await
             .unwrap();
-        assert_eq!(read(&mut ws).await, receipt);
+        assert_eq!(read(&mut ws).await, idle);
         let outcome = tokio::task::spawn_blocking(move || {
             http.exchange(&Request {
                 self_xid: b"b".to_vec(),
@@ -188,7 +175,6 @@ async fn crossed_http_publication_precedes_new_socket_receipt() {
             read(&mut ws).await,
             json!({"room":"r","self":"a","next":"B","values":["ÿ",""]})
         );
-        assert_eq!(read(&mut ws).await, json!({"b64":1,"room":"r","self":"a"}));
         assert_eq!(
             read(&mut ws).await,
             json!({

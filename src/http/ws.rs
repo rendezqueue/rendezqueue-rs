@@ -208,7 +208,7 @@ async fn connection(stream: TcpStream, rooms: Arc<Rooms>) -> io::Result<()> {
             break CloseCode::Policy;
         }
 
-        // Drain the old watch with its own encoding before receipting its replacement.
+        // Drain the old watch with its own encoding before replying to its replacement.
         let admission = rooms.subscribe(&input.room, &input.request, watch.as_mut())?;
         watch = admission.watch;
         if let Some(prior) = admission.crossed {
@@ -221,17 +221,9 @@ async fn connection(stream: TcpStream, rooms: Arc<Rooms>) -> io::Result<()> {
         flags = input.b64;
         let self_xid = input.request.self_xid;
         ids.retain(|id| *id != self_xid);
-        ids.insert(0, self_xid.clone());
+        ids.insert(0, self_xid);
         ids.truncate(2);
-
-        let receipt = Reply {
-            self_xid,
-            ..Reply::default()
-        };
-        send_reply(&mut ws, &room, flags, receipt).await?;
-        if watch.is_none() {
-            send_reply(&mut ws, &room, flags, reply).await?;
-        }
+        send_reply(&mut ws, &room, flags, reply).await?;
     };
     let _ = timeout(
         IO_LIMIT,

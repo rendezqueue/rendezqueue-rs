@@ -3,11 +3,7 @@
 use crate::{Bytes, Request, WsSession, wire};
 use futures_util::{SinkExt, StreamExt};
 use std::{io, time::Duration};
-use tokio::{
-    net::TcpStream,
-    sync::mpsc,
-    time::{Instant, timeout, timeout_at},
-};
+use tokio::{net::TcpStream, sync::mpsc, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
@@ -25,8 +21,7 @@ pub struct WsClient {
     endpoint: String,
     room: Bytes,
     socket: Option<Socket>,
-    outgoing: Option<Request>,
-    deadline: Option<Instant>,
+    outgoing: Vec<Request>,
 }
 impl WsClient {
     /// Pin retained state to a fresh namespace, one room, and a full ws(s) URL.
@@ -48,8 +43,7 @@ impl WsClient {
             endpoint: endpoint.into(),
             room,
             socket: None,
-            outgoing: None,
-            deadline: None,
+            outgoing: Vec::new(),
         })
     }
     pub fn generation(&self) -> u64 {
@@ -58,10 +52,9 @@ impl WsClient {
     pub fn disconnect(&mut self) {
         self.socket = None;
         self.session.disconnect();
-        self.outgoing = None;
-        self.deadline = None;
+        self.outgoing.clear();
     }
-    /// Replace any old socket. Replay previous first, then current on its receipt.
+    /// Replace any old socket. Replay previous and current in order.
     pub async fn connect(&mut self) -> io::Result<()> {
         self.disconnect();
         let config = WebSocketConfig::default()
@@ -88,13 +81,11 @@ impl WsClient {
             self.disconnect();
         }
         let action = self.session.enqueue(value).map_err(io::Error::other)?;
-        if action.send.is_some() {
-            self.outgoing = action.send;
-        }
+        self.outgoing.extend(action.send);
         Ok(())
     }
     async fn publish(&mut self) -> io::Result<()> {
-        if let Some(request) = self.outgoing.take() {
+        for request in std::mem::take(&mut self.outgoing) {
             let bytes = wire::encode_envelope(&request, &self.room);
             if bytes.len() > wire::REQUEST_LIMIT {
                 return Err(io::Error::new(
@@ -114,7 +105,6 @@ impl WsClient {
             .await?
             .map_err(io::Error::other)?;
             self.socket = Some(socket);
-            self.deadline = Some(Instant::now() + DEADLINE);
         }
         Ok(())
     }
@@ -140,7 +130,7 @@ impl WsClient {
     ) -> io::Result<Option<Vec<Bytes>>> {
         self.publish().await?;
         // Only the pending read may be interrupted by application input, never
-        // a write or a Pong flush. The receipt deadline stays absolute.
+        // a write or a Pong flush.
         let frame = if let Some(input) = input.filter(|_| self.session.client.queued().is_empty()) {
             tokio::select! {
                 frame = self.read_frame() => frame?,
@@ -157,15 +147,9 @@ impl WsClient {
 
     async fn read_frame(&mut self) -> io::Result<Message> {
         let socket = self.socket.as_mut().ok_or_else(not_connected)?;
-        let frame = if let Some(at) = self.deadline {
-            if Instant::now() >= at {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            timeout_at(at, socket.next()).await?
-        } else {
-            socket.next().await
-        };
-        frame
+        socket
+            .next()
+            .await
             .transpose()
             .map_err(io::Error::other)?
             .ok_or_else(not_connected)
@@ -193,9 +177,6 @@ impl WsClient {
                     .session
                     .receive(response.reply)
                     .map_err(io::Error::other)?;
-                if !self.session.awaiting_receipt() || update.send.is_some() {
-                    self.deadline = None;
-                }
                 self.outgoing = update.send;
                 Ok(update.delivery)
             }

@@ -64,7 +64,6 @@ mod ordered;
 mod ordered_policy;
 pub use ordered::OrderedServer;
 
-mod ws_channel;
 pub mod ws_session;
 mod ws_wake;
 pub use ws_session::{WsError, WsSession, WsUpdate};

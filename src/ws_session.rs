@@ -1,13 +1,13 @@
-//! Retained single-room PlySwap session. Socket identity, room routing, framing,
-//! deadlines and receipt uncertainty belong to the transport, not this state.
+//! Retained single-room PlySwap session. Socket identity, framing and deadlines
+//! belong to the transport.
 use crate::client::Observed;
-use crate::ws_channel::{Channel, Frame};
-use crate::{Bytes, Client, Exhausted, Mode, Reply, Request};
+use crate::{Bytes, Client, Exhausted, Reply, Request};
 use std::fmt;
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct WsUpdate {
-    pub send: Option<Request>,
+    /// Publish in order without waiting for replies. At most previous and current.
+    pub send: Vec<Request>,
     /// Exactly one completion for this local generation, including completed EMPTY.
     pub delivery: Option<Vec<Bytes>>,
 }
@@ -39,7 +39,7 @@ impl From<Exhausted> for WsError {
 
 pub struct WsSession {
     pub(crate) client: Client,
-    channel: Option<Channel>,
+    connected: bool,
 }
 
 impl WsSession {
@@ -47,7 +47,7 @@ impl WsSession {
     pub fn new(namespace: Bytes) -> Self {
         Self {
             client: Client::new(namespace),
-            channel: None,
+            connected: false,
         }
     }
 
@@ -55,90 +55,59 @@ impl WsSession {
         self.client.generation()
     }
 
-    pub fn awaiting_receipt(&self) -> bool {
-        self.client.active().is_some()
-    }
-
-    fn issue(&mut self, mode: Mode) -> Result<WsUpdate, WsError> {
-        Ok(WsUpdate {
-            send: self.client.issue(mode, false)?.map(|p| p.request),
-            delivery: None,
-        })
+    fn publish(&mut self, replay: bool) -> Result<WsUpdate, WsError> {
+        let mut update = WsUpdate::default();
+        if replay {
+            update.send.extend(self.client.previous().cloned());
+        }
+        update.send.push(self.client.prepare_current()?);
+        Ok(update)
     }
 
     pub fn start(&mut self) -> Result<WsUpdate, WsError> {
-        if self.channel.is_some() {
+        if self.connected {
             return Err(WsError::AlreadyConnected);
         }
-        self.channel = Some(Channel::default());
-        self.issue(if self.client.previous().is_some() {
-            Mode::Previous
-        } else {
-            Mode::Current
-        })
+        let update = self.publish(true)?;
+        self.connected = true;
+        Ok(update)
     }
 
     pub fn disconnect(&mut self) {
-        self.channel = None;
-        self.client.timeout();
+        self.connected = false;
     }
 
     pub fn enqueue(&mut self, value: Bytes) -> Result<WsUpdate, WsError> {
         self.client.enqueue(value);
-        self.wake()
-    }
-
-    fn wake(&mut self) -> Result<WsUpdate, WsError> {
-        if self
-            .channel
-            .as_ref()
-            .is_some_and(|ch| ch.watching.is_some())
-            && self.client.can_publish()
-            && !self.awaiting_receipt()
-        {
-            self.issue(Mode::Current)
+        if self.connected && self.client.can_publish() {
+            self.publish(false)
         } else {
             Ok(WsUpdate::default())
         }
     }
 
-    /// Accept a room-validated reply from the current socket only. A receipt can
-    /// release an earlier crossed observation, but supplies no peer data itself.
+    /// Immediate responses and pushed observations have the same meaning.
+    /// The caller checks room and socket identity before forwarding a frame.
     pub fn receive(&mut self, reply: Reply) -> Result<WsUpdate, WsError> {
-        let frame = self.channel.as_mut().ok_or(WsError::NotConnected)?.receive(
-            self.client.active().map(|p| &p.request),
-            &self.client.self_id(),
-            reply,
-        );
-        let push = match frame {
-            Frame::Unexpected => return Err(WsError::UnexpectedFrame),
-            Frame::Ignore => return Ok(WsUpdate::default()),
-            Frame::PreviousReceipt => {
-                self.client.timeout();
-                return self.issue(Mode::Current);
-            }
-            Frame::CurrentReceipt(crossed) => {
-                self.client.timeout();
-                let Some(push) = crossed else {
-                    return self.wake();
-                };
-                push
-            }
-            Frame::Observe(push) => push,
-        };
+        if !self.connected {
+            return Err(WsError::NotConnected);
+        }
+        if !reply.is_valid() {
+            return Err(WsError::UnexpectedFrame);
+        }
+        if reply.peer_xid.is_empty() && reply.next_xid.is_empty() {
+            return Ok(WsUpdate::default());
+        }
         self.client.check_ws_followup()?;
-        let channel = self.channel.as_mut().expect("connected");
-        let watch = channel.watching.as_ref().expect("observation has a watch");
-        let Some(observed) = self.client.observe(watch, &push)? else {
-            return self.wake();
+        let Some(observed) = self.client.observe(&reply)? else {
+            return Ok(WsUpdate::default());
         };
-        // If our admitted row was idle, we owe a sealed EMPTY previous FULL before
-        // publishing current. Nonempty rows already supplied their own successor.
-        let seal = observed == Observed::Complete && watch.next_xid.is_empty();
-        channel.watching = None;
-        let mut update = self.issue(if seal { Mode::Previous } else { Mode::Current })?;
-        if observed == Observed::Complete {
-            update.delivery = Some(push.values);
+        let complete = observed == Observed::Complete;
+        // DATA already carried our successor. Provisional EMPTY still needs sealing.
+        let seal = complete && self.client.previous().is_some_and(|p| p.values.is_empty());
+        let mut update = self.publish(seal)?;
+        if complete {
+            update.delivery = Some(reply.values);
         }
         Ok(update)
     }
