@@ -130,6 +130,37 @@ async fn managed_socket_replays_on_disconnect_and_ignores_duplicate_pushes() {
 }
 
 #[tokio::test]
+async fn keep_alive_can_upgrade_after_buffered_http_requests() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, async {
+        let mut server = HttpServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr();
+        let mut stream = BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let body = r#"{"room":"keep","self":"a"}"#;
+        let post = format!("POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        stream.write_all(post.repeat(2).as_bytes()).await.unwrap();
+        for _ in 0..2 {
+            assert!(server.serve_next(wait).unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 200 "));
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+            }
+            let mut reply = vec![0; body.len()];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, body.as_bytes());
+        }
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), stream).await.unwrap();
+        ws.send(frame(json!({"room":"keep","self":"b"}))).await.unwrap();
+        assert_eq!(read(&mut ws).await, json!({"room":"keep","self":"b","peer":"a"}));
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn crossed_http_push_and_immediate_response_keep_their_own_encodings() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut server = HttpServer::bind("127.0.0.1:0").unwrap();
@@ -139,17 +170,22 @@ async fn crossed_http_push_and_immediate_response_keep_their_own_encodings() {
             Duration::from_secs(2),
         )
         .unwrap();
-        let addr = server.attach_websocket("127.0.0.1:0").unwrap();
-        let owner = thread::spawn(move || {
-            assert!(server.serve_next(Duration::from_secs(5)).unwrap());
-            server
-        });
+        let addr = server.local_addr();
+        // No HTTP worker is running. Upgrades and frames must progress independently.
+        for path in ["/other", "/?room=r"] {
+            assert!(matches!(connect_async(format!("ws://{addr}{path}")).await,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 404));
+        }
         let (mut ws, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
         let idle = json!({"room":"r","self":"a"});
         ws.send(frame(json!({"room":"r","self":"a","peer":"b"})))
             .await
             .unwrap();
         assert_eq!(read(&mut ws).await, idle);
+        let owner = thread::spawn(move || {
+            assert!(server.serve_next(Duration::from_secs(5)).unwrap());
+            server
+        });
         let outcome = tokio::task::spawn_blocking(move || {
             http.exchange(&Request {
                 self_xid: b"b".to_vec(),

@@ -8,20 +8,14 @@ fn main() -> ExitCode {
         let options = match serve_options::parse(&paths[1..]) {
             Ok(options) => options,
             Err(error) => {
-                eprintln!(
-                    "{error}\nusage: rendezqueue serve [bind-address] [--ws WS-ADDRESS] [--ttl SECONDS]"
-                );
+                eprintln!("{error}\nusage: rendezqueue serve [bind-address] [--ttl SECONDS]");
                 return ExitCode::FAILURE;
             }
         };
         let result = rendezqueue::http::HttpServer::bind_with_ttl(&options.bind, options.ttl)
             .and_then(|mut server| {
-                if let Some(addr) = options.ws {
-                    let addr = server.attach_websocket(addr)?;
-                    println!("WebSocket: ws://{addr}/");
-                }
                 println!(
-                    "Listening on http://{}; POST / (JSON/query room); cache TTL {}s",
+                    "Listening on http://{}; POST / (JSON/query room) or WebSocket upgrade; cache TTL {}s",
                     server.local_addr(),
                     options.ttl.as_secs()
                 );
@@ -35,7 +29,7 @@ fn main() -> ExitCode {
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: rendezqueue serve [bind-address] [--ws WS-ADDRESS] [--ttl SECONDS] | <scenario.sxpb> [...]"
+            "usage: rendezqueue serve [bind-address] [--ttl SECONDS] | <scenario.sxpb> [...]"
         );
         return ExitCode::FAILURE;
     }

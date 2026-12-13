@@ -3,6 +3,7 @@
 mod concurrency_tests;
 #[cfg(test)]
 mod expiry_tests;
+mod listener;
 mod reaper;
 mod workers;
 mod ws;
@@ -10,15 +11,16 @@ mod ws;
 use crate::{
     Bytes, Client, Exhausted, Mode, Outcome, Packet, Request, server::expiry::Rooms, wire,
 };
+use listener::{Incoming, Listener};
 use reaper::Reaper;
 use std::{
-    fmt,
-    io::{self, Read},
+    fmt, io,
     net::{SocketAddr, ToSocketAddrs},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-use tiny_http::{Header, Method, Response, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::http::{Method, StatusCode, Version, header};
 
 fn json_content_type(value: &str) -> bool {
     value
@@ -30,16 +32,14 @@ fn json_content_type(value: &str) -> bool {
 /// Volatile per-room server. Inbound TLS, deadlines and public-service hardening
 /// belong to a separately configured reverse proxy; the CLI binds loopback.
 pub struct HttpServer {
-    // Drop maintenance first, without owning the cache lock.
-    websocket: Option<ws::Listener>,
+    listener: Listener,
     reaper: Reaper,
-    listener: tiny_http::Server,
     rooms: Arc<Rooms>,
 }
 
 /// Inactivity lifetime for each successfully requested XID, not an entire room.
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(20);
-/// Application workers, not a bound on tiny_http's internal connections/queue.
+/// HTTP workers. WebSocket sessions run separately on the I/O thread.
 pub const DEFAULT_WORKERS: usize = 4;
 impl HttpServer {
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
@@ -54,134 +54,114 @@ impl HttpServer {
                 "cache TTL must be nonzero",
             ));
         }
-        let listener = tiny_http::Server::http(addr).map_err(io::Error::other)?;
         let rooms = Arc::new(Rooms::new(ttl));
         let reaper = Reaper::start(Arc::clone(&rooms), ttl)?;
         Ok(Self {
-            websocket: None,
+            listener: Listener::start(addr, rooms.clone())?,
             reaper,
-            listener,
             rooms,
         })
     }
-    /// Bind a dedicated WebSocket listener to the same volatile rooms as HTTP.
-    pub fn attach_websocket(&mut self, addr: impl ToSocketAddrs) -> io::Result<SocketAddr> {
-        if self.websocket.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "WebSocket listener already attached",
-            ));
-        }
-        let (addr, listener) = ws::Listener::start(addr, Arc::clone(&self.rooms))?;
-        self.websocket = Some(listener);
-        Ok(addr)
-    }
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener.server_addr().to_ip().expect("TCP listener")
+        self.listener.addr
     }
     pub fn room_count(&self) -> usize {
         self.rooms.len()
     }
 
-    fn handle(&self, mut request: tiny_http::Request) {
-        let (status, body) = self.dispatch(&mut request);
-        let response = Response::from_data(body)
-            .with_status_code(StatusCode(status))
-            .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-        // A lost response does not roll back a processed exchange.
-        if let Err(e) = request.respond(response) {
-            eprintln!("PlySwap response write failed: {e}");
-        }
+    fn handle(&self, mut request: Incoming) {
+        self.listener.runtime.block_on(async {
+            let (status, body) = self.dispatch(&mut request).await;
+            // On early rejection unread bytes must never become another request.
+            let reuse = matches!(status, 200 | 409)
+                && request.version == Version::HTTP_11 && !request.connection_token("close");
+            let status = StatusCode::from_u16(status).unwrap();
+            let close = if reuse { "" } else { "Connection: close\r\n" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{close}\r\n", body.len());
+            if request.stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if request.method != Method::HEAD && request.stream.write_all(&body).await.is_err() {
+                return;
+            }
+            if reuse {
+                self.listener.reuse(request.stream);
+            }
+        });
     }
 
-    fn dispatch(&self, request: &mut tiny_http::Request) -> (u16, Vec<u8>) {
+    async fn dispatch(&self, request: &mut Incoming) -> (u16, Vec<u8>) {
         fn error(status: u16, message: &str) -> (u16, Vec<u8>) {
             (
                 status,
                 serde_json::to_vec(&serde_json::json!({"error": message})).unwrap(),
             )
         }
-        if !wire::is_route(request.url()) {
+        if !wire::is_route(&request.target) {
             return error(404, "unknown endpoint");
         }
-        let query_room = match wire::query_room(request.url()) {
+        let query_room = match wire::query_room(&request.target) {
             Ok(room) => room,
             Err(_) => return error(400, "invalid query room"),
         };
-        if request.method() != &Method::Post {
+        if request.method != Method::POST {
             return error(405, "POST required");
         }
-        let content_types: Vec<_> = request
-            .headers()
-            .iter()
-            .filter(|h| h.field.equiv("Content-Type"))
-            .collect();
-        if content_types.len() != 1 || !json_content_type(content_types[0].value.as_str()) {
+        let headers = &request.headers;
+        if !request
+            .single(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(json_content_type)
+        {
             return error(415, "application/json required");
         }
-        if request
-            .headers()
-            .iter()
-            .any(|h| h.field.equiv("Content-Encoding"))
-        {
+        if headers.contains_key(header::CONTENT_ENCODING) {
             return error(415, "content encoding not supported");
         }
-        // tiny_http's chunk decoder can hide premature EOF as a clean end of
-        // body. Require one explicit fixed length instead of guessing completion.
-        let lengths = request
-            .headers()
-            .iter()
-            .filter(|h| h.field.equiv("Content-Length"))
-            .count();
-        if request
-            .headers()
-            .iter()
-            .any(|h| h.field.equiv("Transfer-Encoding"))
-            || lengths != 1
-        {
+        let Some(length) = request
+            .single(header::CONTENT_LENGTH)
+            .filter(|_| !headers.contains_key(header::TRANSFER_ENCODING))
+        else {
             return error(
                 411,
                 "one Content-Length required; transfer encoding unsupported",
             );
-        }
-        if request.headers().iter().any(|h| {
-            h.field.equiv("Upgrade")
-                || (h.field.equiv("Connection")
-                    && h.value
-                        .as_str()
-                        .split(',')
-                        .any(|v| v.trim().eq_ignore_ascii_case("upgrade")))
-        }) {
+        };
+        if request.upgrade() {
             return error(400, "connection upgrade unsupported");
         }
-        let Some(declared_length) = request.body_length() else {
+        let Some(declared_length) = length
+            .to_str()
+            .ok()
+            .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
             return error(400, "invalid Content-Length");
         };
         let query_length = request
-            .url()
+            .target
             .split_once('?')
             .map_or(0, |(_, query)| query.len());
         if query_length > wire::REQUEST_LIMIT
-            || declared_length > wire::REQUEST_LIMIT.saturating_sub(query_length)
+            || declared_length > wire::REQUEST_LIMIT - query_length
         {
             return error(413, "request too large");
         }
-        let mut bytes = vec![];
-        if request
-            .as_reader()
-            .take((wire::REQUEST_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            return error(400, "body read failed");
+        if let Some(expect) = headers.get(header::EXPECT) {
+            if !expect.as_bytes().eq_ignore_ascii_case(b"100-continue") {
+                return error(417, "unsupported expectation");
+            }
+            if request
+                .stream
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return error(400, "body read failed");
+            }
         }
-        if bytes.len() > wire::REQUEST_LIMIT {
-            return error(413, "request too large");
-        }
-        // tiny_http's streaming fixed-length reader can report clean EOF on
-        // truncation. Never process a complete JSON prefix of an incomplete body.
-        if bytes.len() != declared_length {
+        let mut bytes = vec![0; declared_length];
+        if request.stream.read_exact(&mut bytes).await.is_err() {
             return error(400, "incomplete request body");
         }
         let input = match wire::decode_envelope(&bytes, query_room.as_deref()) {
@@ -202,16 +182,24 @@ impl HttpServer {
         }
     }
 
-    /// Process at most one request; false means no request arrived in the wait.
+    /// Process at most one ordinary HTTP request. WebSockets run independently.
+    /// Returns false if no request arrived in the wait.
     /// This wait is not a body-read deadline.
     pub fn serve_next(&mut self, wait: Duration) -> io::Result<bool> {
+        // A synchronous caller can itself be inside Tokio, which doesn't
+        // allow nesting block_on. The normal worker pool already owns threads.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.serve_one(wait))?
+                    .join()
+                    .map_err(|_| io::Error::other("HTTP worker panicked"))?
+            });
+        }
         self.serve_one(wait)
     }
     fn serve_one(&self, wait: Duration) -> io::Result<bool> {
         self.reaper.check()?;
-        if let Some(listener) = &self.websocket {
-            listener.check()?;
-        }
         let request = self.listener.recv_timeout(wait)?;
         self.reaper.check()?;
         if let Some(request) = request {
@@ -221,14 +209,13 @@ impl HttpServer {
             Ok(false)
         }
     }
-    /// Run a fixed application-worker pool. Each worker receives directly from
-    /// tiny_http; no extra application request queue or per-request thread.
+    /// Run a fixed HTTP worker pool. Upgraded sockets do not use these workers.
     pub fn run(&mut self) -> io::Result<()> {
         self.run_until(DEFAULT_WORKERS, &AtomicBool::new(false))
     }
     /// Cooperative stop: finish worker-owned requests, then join all workers.
     /// Idle workers poll within 100ms. This does NOT cancel active socket I/O,
-    /// drain tiny_http's entire queue, or impose a shutdown deadline. A request
+    /// drain the listener queue, or impose a shutdown deadline. A request
     /// racing with stop and already received is also finished. Scoped workers
     /// cannot outlive this call/server; stalled I/O can postpone return.
     pub fn run_until(&mut self, worker_count: usize, stop: &AtomicBool) -> io::Result<()> {

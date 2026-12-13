@@ -1,4 +1,4 @@
-//! Lexically scoped application workers. Transport queues remain library-owned.
+//! Lexically scoped HTTP application workers.
 use std::{
     io,
     sync::{

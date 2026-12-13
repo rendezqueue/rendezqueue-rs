@@ -3,9 +3,8 @@
 A Rust PlySwap rendezvous exchange library with a shared HTTP/WebSocket cache and retained clients.
 
 ```sh
-cargo run -- serve                     # loopback, port 15050; 20s cache TTL
-cargo run -- serve --ws 127.0.0.1:15051  # also serve WS from the same cache
-cargo run -- serve --ttl 60    # optional server-side inactivity TTL
+cargo run -- serve                     # HTTP and WS on 127.0.0.1:15050; 20s cache TTL
+cargo run -- serve --ttl 60            # optional server-side inactivity TTL
 # In another terminal:
 cargo run --example http_exchange      # two clients exchange greetings over HTTP
 ```
@@ -13,7 +12,7 @@ cargo run --example http_exchange      # two clients exchange greetings over HTT
 ## RendezqueueClient
 
 Run two copies against the local server, using the same fresh room.
-For push instead of polling, start the server with `--ws` as above and point the client at the WebSocket URL like `ws://127.0.0.1:15051/`.
+For push instead of polling, point the client at the WebSocket URL like: `ws://127.0.0.1:15050/`.
 
 ```rust
 use rendezqueue::RendezqueueClient;

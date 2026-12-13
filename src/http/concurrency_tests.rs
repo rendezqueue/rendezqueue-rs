@@ -15,7 +15,7 @@ pub(super) fn slow(addr: SocketAddr) -> TcpStream {
 }
 
 pub(super) fn wait_for_body_reader(stream: &TcpStream) {
-    // tiny_http sends 100 Continue only when the handler calls as_reader().
+    // Only the worker with the request can send 100 Continue.
     // This establishes actual worker ownership before sending the healthy RPC.
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut reader = BufReader::new(stream);

@@ -1,111 +1,28 @@
+use super::listener::{Incoming, Stream};
 use crate::{
     Bytes, KeyedReply, Outcome, Reply,
     server::expiry::{Rooms, watches::Watch},
     wire,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::{
-    io,
-    net::{SocketAddr, TcpListener, ToSocketAddrs},
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 use tokio::{
-    net::TcpStream,
-    sync::oneshot,
-    task::JoinSet,
-    time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout},
+    io::AsyncWriteExt,
+    time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config,
+    WebSocketStream,
     tungstenite::{
         Message,
-        handshake::server::{Request, Response},
-        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
+        handshake::server::{Request, create_response, write_response},
+        http::{StatusCode, header},
+        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
-type Socket = WebSocketStream<TcpStream>;
-const MAX_CONNECTIONS: usize = 256;
-const IO_LIMIT: Duration = Duration::from_secs(10);
-
-pub(super) struct Listener {
-    stop: Option<oneshot::Sender<()>>,
-    owner: Option<thread::JoinHandle<io::Result<()>>>,
-}
-impl Listener {
-    pub(super) fn start(
-        addr: impl ToSocketAddrs,
-        rooms: Arc<Rooms>,
-    ) -> io::Result<(SocketAddr, Self)> {
-        let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let (stop, shutdown) = oneshot::channel();
-        let listener = {
-            let _entered = rt.enter();
-            tokio::net::TcpListener::from_std(listener)?
-        };
-        let owner = thread::Builder::new()
-            .name("plyswap-ws".into())
-            .spawn(move || rt.block_on(serve(listener, rooms, shutdown)))?;
-        Ok((
-            addr,
-            Self {
-                stop: Some(stop),
-                owner: Some(owner),
-            },
-        ))
-    }
-    pub(super) fn check(&self) -> io::Result<()> {
-        if self.owner.as_ref().is_some_and(|t| t.is_finished()) {
-            Err(io::Error::other("WebSocket listener stopped"))
-        } else {
-            Ok(())
-        }
-    }
-}
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.stop.take();
-        if let Some(owner) = self.owner.take() {
-            let _ = owner.join();
-        }
-    }
-}
-
-async fn serve(
-    listener: tokio::net::TcpListener,
-    rooms: Arc<Rooms>,
-    mut shutdown: oneshot::Receiver<()>,
-) -> io::Result<()> {
-    let mut clients = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            _ = clients.join_next(), if !clients.is_empty() => (),
-            stream = listener.accept() => {
-                let stream = match stream {
-                    Ok((stream, _)) => stream,
-                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
-                    Err(e) => {
-                        // Resource pressure on accept must not tear down established sessions.
-                        eprintln!("WebSocket accept failed: {e}");
-                        sleep(Duration::from_millis(250)).await;
-                        continue;
-                    }
-                };
-                if clients.len() < MAX_CONNECTIONS {
-                    clients.spawn(connection(stream, rooms.clone()));
-                }
-            }
-        }
-    }
-}
+type Socket = WebSocketStream<Stream>;
+pub(super) const MAX_CONNECTIONS: usize = 256;
+pub(super) const IO_LIMIT: Duration = Duration::from_secs(10);
 
 async fn send(ws: &mut Socket, frame: Message) -> io::Result<()> {
     timeout(IO_LIMIT, ws.send(frame))
@@ -127,28 +44,30 @@ async fn send_reply(ws: &mut Socket, room: &[u8], b64: u8, reply: Reply) -> io::
     .await
 }
 
-#[allow(clippy::result_large_err)] // tungstenite's handshake callback signature
-async fn connection(stream: TcpStream, rooms: Arc<Rooms>) -> io::Result<()> {
+pub(super) async fn connection(mut incoming: Incoming, rooms: Arc<Rooms>) -> io::Result<()> {
+    if incoming.headers.contains_key(header::TRANSFER_ENCODING)
+        || (incoming.headers.contains_key(header::CONTENT_LENGTH)
+            && !incoming
+                .single(header::CONTENT_LENGTH)
+                .is_some_and(|v| v == "0"))
+    {
+        return incoming.reject(StatusCode::BAD_REQUEST).await;
+    }
+    let mut req = Request::new(());
+    *req.version_mut() = incoming.version;
+    *req.headers_mut() = std::mem::take(&mut incoming.headers);
+    let Ok(response) = create_response(&req) else {
+        return incoming.reject(StatusCode::BAD_REQUEST).await;
+    };
+    let mut bytes = Vec::new();
+    write_response(&mut bytes, &response).map_err(io::Error::other)?;
+    timeout(IO_LIMIT, incoming.stream.write_all(&bytes)).await??;
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .max_frame_size(Some(wire::REQUEST_LIMIT))
         .max_message_size(Some(wire::REQUEST_LIMIT));
-    let mut ws = timeout(
-        IO_LIMIT,
-        accept_hdr_async_with_config(
-            stream,
-            |req: &Request, response: Response| {
-                if req.uri().path_and_query().map(|x| x.as_str()) == Some(wire::ROUTE) {
-                    Ok(response)
-                } else {
-                    Err(Response::builder().status(404).body(None).unwrap())
-                }
-            },
-            Some(config),
-        ),
-    )
-    .await?
-    .map_err(io::Error::other)?;
+    let mut ws =
+        WebSocketStream::from_raw_socket(incoming.stream, Role::Server, Some(config)).await;
     let first_publication = Instant::now() + IO_LIMIT;
     let interval = rooms.ping_interval();
     let mut ping = interval_at(Instant::now() + interval, interval);

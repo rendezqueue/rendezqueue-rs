@@ -33,9 +33,12 @@ getrandom = "0.4"
 hashlink = "=0.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tiny_http = "0.12.0"
+httparse = "1"
 futures-util = { version = "0.3", features = ["sink"] }
-tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros"] }
+tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 sxpb = { git = "https://github.com/sxproto/sxpb-rs", rev = "3d362ed3518b17e29ed9d67e80c6f23d6384dfc4" }
+
+[dev-dependencies]
+tiny_http = "0.12.0"

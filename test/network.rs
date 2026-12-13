@@ -641,6 +641,28 @@ fn positional_arrays_are_not_packets_and_cannot_create_rooms() {
 }
 
 #[test]
+fn post_cannot_upgrade_or_repeat_its_length() {
+    let (origin, worker) = serve(2);
+    let host = origin.strip_prefix("http://").unwrap();
+    let body = r#"{"room":"r","self":"a"}"#;
+    for (extra, status) in [
+        ("Connection: Upgrade\r\nUpgrade: websocket".into(), 400),
+        (format!("Content-Length: {}", body.len()), 411),
+    ] {
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        write!(stream, "POST / HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    }
+    assert_eq!(worker.join().unwrap().room_count(), 0);
+}
+
+#[test]
 fn truncated_content_length_body_cannot_create_protocol_state() {
     let (origin, worker) = serve(1);
     let url = endpoint(&origin);
@@ -648,7 +670,6 @@ fn truncated_content_length_body_cannot_create_protocol_state() {
     let mut stream = TcpStream::connect(host).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream.set_write_timeout(Some(WAIT)).unwrap();
-    // tiny_http prebuffers <=1024 bytes; exercise its larger streaming reader.
     write!(stream, "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n", url.strip_prefix(&origin).unwrap()).unwrap();
     stream
         .write_all(br#"{"room":"truncated","self":"a","peer":"b","values":["hi"],"next":"a1"}"#)

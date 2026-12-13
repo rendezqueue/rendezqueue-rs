@@ -30,5 +30,6 @@ Captured on atomman AMD Ryzen9 7945HX, Linux x86_64, rootless container, pinned
 nightly2026-08-18 rustc1.100.0-nightly / LLVM23, nice/ionice. No CPU/frequency
 isolation; warm builds, randomized hashing. Compilations/downloads and initial
 reports used persistent atomman/local NVMe caches, not the shared source tree.
-No production/RSS/adversarial ingress or hard-latency claim follows. tiny_http's
-internal connection tasks/queue are outside the application-worker bound.
+These results predate the shared HTTP/WebSocket listener and measure the
+tiny_http adapter. No production/RSS/adversarial ingress or hard-latency
+claim follows.

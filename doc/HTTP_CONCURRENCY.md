@@ -43,10 +43,15 @@ helpers; full-maintenance registry compaction is not a production reaper path.
 
 ## Worker lifetime
 
-`serve_next` preserves its synchronous one-request contract. `run` uses four
-fixed, scoped workers; `run_until(count, stop)` allows another positive count.
-Workers directly receive from tiny_http. No application queue, per-request
-thread, detached worker or transport fork is added.
+`serve_next` synchronously serves one HTTP request. Inside Tokio it uses a
+scoped thread to avoid nesting runtimes; the caller still blocks. `run` uses
+four fixed, scoped workers; `run_until(count, stop)` allows another positive
+count.
+A Tokio thread accepts connections and reads HTTP/1 request headers. WebSocket
+upgrades and sessions stay on that thread. Other requests move with their
+buffered streams through a 256-entry channel to the HTTP workers. A worker
+reads the body, serves the request and writes the response before handing a
+reusable connection back for its next request. Only the receive is serialized.
 
 Startup is gated until every fallible thread spawn succeeds. An abort-on-drop
 guard lives **inside** the thread-scope closure, so failure or startup unwinding
@@ -56,15 +61,17 @@ joined, and failure is returned. All scoped threads are joined before returning.
 
 Stop is **cooperative draining of worker-owned requests**. Idle workers poll at
 100ms; a request already returned by receive, including one racing with stop,
-is finished. Active reads, response writes or tiny_http request destruction can
-block indefinitely. Stop is not cancellation or a shutdown deadline, and does
-not drain tiny_http's entire internal queue. The borrowed server cannot be
-destroyed until its run call finishes. Maintenance continues during draining.
+is finished. Active body reads or response writes can block indefinitely.
+Stop is not cancellation or a shutdown deadline, and does not drain all queued
+requests. The borrowed server cannot be destroyed until its run call finishes.
+Maintenance continues during draining.
 
-Only application request execution is bounded by the worker count. tiny_http's
-internal connection tasks and queued requests remain outside that bound. All
-workers can be occupied by slow clients or one hot room. Body/header/write
-deadlines, admission/shape/capacity policies and public deployment remain separate.
+A full channel returns HTTP 503 without admitting a publication. Connections
+still sending headers are outside the worker and queue limits. A header block
+has a 10-second read deadline and is limited to 128 fields and 1 MiB plus
+64 KiB including the request line. Slow bodies or
+one hot room can occupy all HTTP workers. Dropping the server stops the I/O
+thread and its WebSocket sessions.
 
 ## Evidence and performance
 
@@ -78,7 +85,7 @@ only after a completed RPC establishes startup, and cooperative stop waiting
 until a test-owned slow socket is closed. Existing expiry/recovery and
 wire tests remain in force.
 
-[Actual HTTP measurements](../test/performance/README.md) retain all72 trials and
+[Earlier HTTP measurements](../test/performance/README.md) retain all72 trials and
 regressions. More workers improve isolation, not universally throughput. The
 small/fresh-TCP benchmark is not a cleanup-burst, deployment, fairness, DoS or
 worst-case guarantee. The Rust-only core/cache comparison tests are independent

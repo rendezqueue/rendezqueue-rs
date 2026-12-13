@@ -18,7 +18,7 @@ fn client(url: &str, room: u8) -> RendezqueueClient {
 async fn exchange_and_seal_without_waiting_on_the_application() {
     let mut server = HttpServer::bind("127.0.0.1:0").unwrap();
     let http = format!("http://{}/", server.local_addr());
-    let ws = format!("ws://{}/", server.attach_websocket("127.0.0.1:0").unwrap());
+    let ws = format!("ws://{}/", server.local_addr());
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let worker = thread::spawn(move || server.run_until(2, &signal).unwrap());
