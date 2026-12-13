@@ -1,17 +1,19 @@
 # rendezqueue-rs
 
-A Rust PlySwap rendezvous exchange library with an HTTP server and retained clients.
+A Rust PlySwap rendezvous exchange library with a shared HTTP/WebSocket cache and retained clients.
 
 ```sh
 cargo run -- serve                     # loopback, port 15050; 20s cache TTL
+cargo run -- serve --ws 127.0.0.1:15051  # also serve WS from the same cache
 cargo run -- serve --ttl 60    # optional server-side inactivity TTL
 # In another terminal:
 cargo run --example http_exchange      # two clients exchange greetings over HTTP
 ```
 
-## Managed HTTP client
+## RendezqueueClient
 
 Run two copies against the local server, using the same fresh room.
+For push instead of polling, start the server with `--ws` as above and point the client at the WebSocket URL like `ws://127.0.0.1:15051/`.
 
 ```rust
 use rendezqueue::RendezqueueClient;
@@ -35,8 +37,8 @@ separate expiry queue and per-room locks. Both cores use `self_xid`, `peer_xid`,
 `next_xid`, `values`; optional XIDs use empty byte vectors for absence.
 `run()` uses four scoped request workers; incremental background cleanup skips
 busy rooms without locking the whole registry through protocol execution.
-To control individual attempts and retries yourself, use
-`http::HttpClient`. See [HTTP](doc/HTTP.md) for polling.
+To control individual attempts and retries yourself, use `http::HttpClient` or `websocket::WsClient`.
+See [HTTP](doc/HTTP.md) for polling and [WebSocket](doc/WEBSOCKET.md) for pushed observations, native Ping/Pong and replay.
 
 ## Development
 

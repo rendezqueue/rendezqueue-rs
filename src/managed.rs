@@ -1,6 +1,7 @@
 use crate::{
     Bytes, Mode, Outcome,
     http::{ExchangeError, HttpClient, TransportError},
+    websocket::WsClient,
 };
 use std::{io, time::Duration};
 use tokio::{
@@ -28,13 +29,15 @@ pub struct RendezqueueClient {
 }
 
 impl RendezqueueClient {
-    /// Start discovery at an absolute HTTP(S) endpoint. Requires a
-    /// running Tokio runtime with time enabled. Polling and retries default to 2 s.
+    /// Start discovery at an absolute HTTP(S) or WS(S) endpoint. Requires a
+    /// running Tokio runtime with I/O and time enabled. Idle HTTP polling and
+    /// retries default to 2 s. A lost socket reconnects and replays retained data.
     pub fn new(url: &str, room: impl AsRef<[u8]>, hue: &str) -> io::Result<Self> {
         Self::with_poll_interval(url, room, hue, Duration::from_secs(2))
     }
 
     /// Set the idle HTTP poll interval and delay between transport retries.
+    /// Healthy WebSocket traffic never waits for this timer.
     pub fn with_poll_interval(
         url: &str,
         room: impl AsRef<[u8]>,
@@ -56,9 +59,19 @@ impl RendezqueueClient {
         let room = room.as_ref().to_vec();
         let (input, incoming) = mpsc::channel(CAPACITY);
         let (outgoing, output) = mpsc::channel(CAPACITY);
-        let http = HttpClient::new(namespace, url, room, Duration::from_secs(10))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let driver = runtime.spawn(poll(http, incoming, outgoing, interval));
+        let driver = if url.starts_with("ws://") || url.starts_with("wss://") {
+            let ws = WsClient::new(namespace, url, room)?;
+            runtime.spawn(async move {
+                tokio::select! {
+                    _ = outgoing.closed() => Ok(()),
+                    result = socket(ws, incoming, &outgoing, interval) => result,
+                }
+            })
+        } else {
+            let http = HttpClient::new(namespace, url, room, Duration::from_secs(10))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            runtime.spawn(poll(http, incoming, outgoing, interval))
+        };
         Ok(Self {
             input,
             output,
@@ -110,6 +123,25 @@ fn retry_io(error: &io::Error) -> bool {
     )
 }
 
+fn retry_socket(error: &io::Error) -> bool {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+        Some(Error::Http(response)) => matches!(response.status().as_u16(), 408 | 429 | 500..=599),
+        Some(Error::Io(e)) => retry_io(e),
+        Some(
+            Error::ConnectionClosed
+            | Error::AlreadyClosed
+            | Error::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake | ProtocolError::HandshakeIncomplete,
+            ),
+        ) => true,
+        _ => matches!(
+            error.kind(),
+            io::ErrorKind::NotConnected | io::ErrorKind::TimedOut
+        ),
+    }
+}
+
 fn retry_http(error: &TransportError) -> bool {
     use ureq::Error;
     match error {
@@ -123,6 +155,31 @@ fn retry_http(error: &TransportError) -> bool {
         )
         | TransportError::Status(408 | 429 | 500..=599) => true,
         _ => false,
+    }
+}
+
+async fn socket(
+    mut client: WsClient,
+    mut input: mpsc::Receiver<Bytes>,
+    output: &mpsc::Sender<Vec<Bytes>>,
+    interval: Duration,
+) -> io::Result<()> {
+    loop {
+        let session = async {
+            client.connect().await?;
+            loop {
+                if let Some(values) = client.step_with_input(Some(&mut input)).await? {
+                    if output.send(values).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        match session.await {
+            Err(error) if retry_socket(&error) => (),
+            result => return result,
+        }
+        sleep(interval).await;
     }
 }
 

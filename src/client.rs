@@ -1,4 +1,4 @@
-use crate::{Bytes, Outcome, Request};
+use crate::{Bytes, Outcome, Reply, Request};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +69,18 @@ impl Client {
         let mut id = self.namespace.clone();
         id.extend_from_slice(&generation.to_be_bytes());
         id
+    }
+
+    pub(crate) fn self_id(&self) -> Bytes {
+        self.id(self.generation)
+    }
+
+    /// WS immediately emits a FULL after a completion. Reserve its attempt and
+    /// leave a successor for the new current before mutating the generation.
+    pub(crate) fn check_ws_followup(&self) -> Result<(), Exhausted> {
+        self.next_attempt.checked_add(1).ok_or(Exhausted)?;
+        self.generation.checked_add(2).ok_or(Exhausted)?;
+        Ok(())
     }
 
     pub(crate) fn can_publish(&self) -> bool {
@@ -154,6 +166,14 @@ impl Client {
     }
 
     pub fn send(&mut self, mode: Mode) -> Result<Option<Packet>, Exhausted> {
+        self.issue(mode, true)
+    }
+
+    pub(crate) fn issue(
+        &mut self,
+        mode: Mode,
+        allow_reference: bool,
+    ) -> Result<Option<Packet>, Exhausted> {
         if self.active.is_some() {
             return Ok(None);
         }
@@ -174,7 +194,8 @@ impl Client {
             Mode::Previous => self.previous.clone().expect("checked previous"),
         };
         if let Some(slot) = self.slot(&r)? {
-            if self.hint(slot) && !r.values.is_empty() && !r.peer_xid.is_empty() {
+            if allow_reference && self.hint(slot) && !r.values.is_empty() && !r.peer_xid.is_empty()
+            {
                 r.peer_xid.clear();
                 r.values.clear();
             }
@@ -226,17 +247,7 @@ impl Client {
         }
         if r.peer_xid.is_empty() {
             if let Outcome::Ok(reply) = outcome {
-                if self.previous.is_none()
-                    && self.peer_xid.is_empty()
-                    && self.generation == 0
-                    && r == self.current()?
-                    && reply.self_xid == r.self_xid
-                    && !reply.peer_xid.is_empty()
-                    && reply.next_xid.is_empty()
-                    && reply.peer_xid != r.self_xid
-                {
-                    self.peer_xid = reply.peer_xid.clone();
-                }
+                self.observe(&r, reply)?;
             }
             return Ok(());
         }
@@ -257,26 +268,58 @@ impl Client {
                 if !packet.request.values.is_empty() {
                     self.set_hint(slot, true);
                 }
-                if matches!(slot, Slot::Current) && !reply.next_xid.is_empty() {
-                    let peer_next = &reply.next_xid;
-                    let generation = self.generation.checked_add(1).ok_or(Exhausted)?;
-                    let next = self.id(generation);
-                    if *peer_next == next {
-                        return Ok(());
-                    }
-                    self.generation = generation;
-                    self.peer_xid = peer_next.clone();
-                    self.batch = None;
-                    self.previous = Some(Request {
-                        next_xid: next,
-                        ..r
-                    });
+                if matches!(slot, Slot::Current)
+                    && self.observe(&r, reply)? == Some(Observed::Complete)
+                {
                     self.received.extend(reply.values.iter().cloned());
-                    self.previous_cached = self.current_cached;
-                    self.current_cached = false;
                 }
             }
         }
         Ok(())
     }
+
+    /// Advance from a validated observation of the current FULL, never from an
+    /// unreceipted packet. Used by both HTTP acceptance and the retained WS session.
+    pub(crate) fn observe(
+        &mut self,
+        r: &Request,
+        reply: &Reply,
+    ) -> Result<Option<Observed>, Exhausted> {
+        if self.active.is_some() || reply.self_xid != r.self_xid || *r != self.current()? {
+            return Ok(None);
+        }
+        if r.peer_xid.is_empty() {
+            if self.previous.is_none()
+                && self.generation == 0
+                && !reply.peer_xid.is_empty()
+                && reply.next_xid.is_empty()
+                && reply.peer_xid != r.self_xid
+            {
+                self.peer_xid = reply.peer_xid.clone();
+                return Ok(Some(Observed::Bound));
+            }
+        } else if !reply.next_xid.is_empty() && reply.peer_xid.is_empty() {
+            let generation = self.generation.checked_add(1).ok_or(Exhausted)?;
+            let next = self.id(generation);
+            if reply.next_xid != next {
+                self.generation = generation;
+                self.peer_xid = reply.next_xid.clone();
+                self.batch = None;
+                self.previous = Some(Request {
+                    next_xid: next,
+                    ..r.clone()
+                });
+                self.previous_cached = self.current_cached;
+                self.current_cached = false;
+                return Ok(Some(Observed::Complete));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Eq, PartialEq)]
+pub(crate) enum Observed {
+    Bound,
+    Complete,
 }

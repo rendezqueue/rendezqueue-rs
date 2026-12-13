@@ -89,7 +89,7 @@ impl OrderedServer {
 
     // Keep ordered discovery in a shared-borrow context. Inlining this loop
     // in serve's mutable context triggers the pinned extractor's borrow error.
-    fn discover(&self, own: &Bytes) -> Bytes {
+    pub(crate) fn discover(&self, own: &Bytes) -> Bytes {
         for (_, row) in self.rows.iter() {
             if row.self_xid != *own && (row.peer_xid.is_empty() || row.peer_xid == *own) {
                 return row.self_xid.clone();

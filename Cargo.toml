@@ -3,6 +3,7 @@ test = [
     { name = "scenario", path = "test/scenario.rs" },
     { name = "managed", path = "test/managed.rs" },
     { name = "network", path = "test/network.rs" },
+    { name = "websocket", path = "test/websocket.rs" },
     { name = "wire", path = "test/wire.rs" },
     { name = "idle", path = "test/idle.rs" },
     { name = "performance_report", path = "test/performance/report.rs" },
@@ -10,6 +11,7 @@ test = [
 
 example = [
     { name = "exchange", path = "example/exchange.rs" },
+    { name = "ws_exchange", path = "example/ws_exchange.rs" },
     { name = "http_exchange", path = "example/http_exchange.rs" },
     { name = "http_benchmark", path = "test/performance/http.rs" },
 ]
@@ -19,7 +21,7 @@ name = "rendezqueue"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "PlySwap rendezvous exchange library and HTTP server"
+description = "PlySwap rendezvous exchange over HTTP and WebSocket"
 license = "0BSD"
 publish = false
 autotests = false
@@ -32,6 +34,8 @@ hashlink = "=0.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tiny_http = "0.12.0"
-tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
 sxpb = { git = "https://github.com/sxproto/sxpb-rs", rev = "3d362ed3518b17e29ed9d67e80c6f23d6384dfc4" }

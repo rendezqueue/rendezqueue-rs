@@ -1,5 +1,5 @@
-//! Volatile PlySwap core; synchronous HTTP adapters add cache expiration.
-//! [`RendezqueueClient`] drives discovery, polling, and retry automatically.
+//! Volatile PlySwap exchange over HTTP and WebSocket.
+//! [`RendezqueueClient`] drives discovery, polling, push, and retry automatically.
 mod client;
 pub mod http;
 mod keyed;
@@ -63,3 +63,9 @@ pub use managed::RendezqueueClient;
 mod ordered;
 mod ordered_policy;
 pub use ordered::OrderedServer;
+
+mod ws_channel;
+pub mod ws_session;
+mod ws_wake;
+pub use ws_session::{WsError, WsSession, WsUpdate};
+pub mod websocket;

@@ -1,4 +1,5 @@
 mod support;
+mod ws_session;
 use rendezqueue::{
     Client,
     Mode::{Current, Previous},

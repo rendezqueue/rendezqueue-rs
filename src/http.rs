@@ -5,6 +5,7 @@ mod concurrency_tests;
 mod expiry_tests;
 mod reaper;
 mod workers;
+mod ws;
 
 use crate::{
     Bytes, Client, Exhausted, Mode, Outcome, Packet, Request, server::expiry::Rooms, wire,
@@ -30,6 +31,7 @@ fn json_content_type(value: &str) -> bool {
 /// belong to a separately configured reverse proxy; the CLI binds loopback.
 pub struct HttpServer {
     // Drop maintenance first, without owning the cache lock.
+    websocket: Option<ws::Listener>,
     reaper: Reaper,
     listener: tiny_http::Server,
     rooms: Arc<Rooms>,
@@ -56,10 +58,23 @@ impl HttpServer {
         let rooms = Arc::new(Rooms::new(ttl));
         let reaper = Reaper::start(Arc::clone(&rooms), ttl)?;
         Ok(Self {
+            websocket: None,
             reaper,
             listener,
             rooms,
         })
+    }
+    /// Bind a dedicated WebSocket listener to the same volatile rooms as HTTP.
+    pub fn attach_websocket(&mut self, addr: impl ToSocketAddrs) -> io::Result<SocketAddr> {
+        if self.websocket.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "WebSocket listener already attached",
+            ));
+        }
+        let (addr, listener) = ws::Listener::start(addr, Arc::clone(&self.rooms))?;
+        self.websocket = Some(listener);
+        Ok(addr)
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.listener.server_addr().to_ip().expect("TCP listener")
@@ -194,6 +209,9 @@ impl HttpServer {
     }
     fn serve_one(&self, wait: Duration) -> io::Result<bool> {
         self.reaper.check()?;
+        if let Some(listener) = &self.websocket {
+            listener.check()?;
+        }
         let request = self.listener.recv_timeout(wait)?;
         self.reaper.check()?;
         if let Some(request) = request {

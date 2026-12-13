@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "expiry/watches.rs"]
+pub(crate) mod watches;
+
 fn oversized(capacity: usize, len: usize) -> bool {
     capacity > len.saturating_mul(4).max(32)
 }
@@ -15,6 +18,7 @@ fn oversized(capacity: usize, len: usize) -> bool {
 #[derive(Default)]
 struct Room {
     core: Server,
+    watches: watches::Waiters,
     refreshed: LinkedHashMap<Bytes, Instant, RandomState>,
 }
 impl Room {
@@ -49,6 +53,8 @@ impl Room {
         if matches!(&outcome, Outcome::Ok(_)) {
             debug_assert!(self.core.contains_xid(&request.self_xid));
             self.refreshed.insert(request.self_xid.clone(), now);
+            self.watches.notify(&self.core, &[]);
+            self.watches.notify(&self.core, &request.self_xid);
         }
         outcome
     }
@@ -134,32 +140,35 @@ impl Rooms {
         room: Bytes,
         request: &Request,
         clock: impl FnOnce() -> Instant,
-        mut slot: Arc<Slot>,
+        slot: Arc<Slot>,
     ) -> io::Result<Outcome> {
-        if request.self_xid.is_empty() {
-            return Ok(Outcome::Reject);
-        }
-        let mut clock = Some(clock);
+        self.with_slot(&room, slot, |r, _| r.serve(request, clock(), self.ttl))
+    }
+    fn with_slot<T>(
+        &self,
+        room: &[u8],
+        mut slot: Arc<Slot>,
+        apply: impl FnOnce(&mut Room, &Arc<Slot>) -> T,
+    ) -> io::Result<T> {
         loop {
             let mut live = slot.live.lock().map_err(|_| poisoned())?;
             if let Some(live_room) = live.as_mut() {
                 // Invoke only after acquiring a live room. Concurrent arrivals
                 // therefore cannot reverse its refresh timestamps.
-                let now = clock.take().expect("clock used once")();
-                let outcome = live_room.serve(request, now, self.ttl);
+                let outcome = apply(live_room, &slot);
                 let retired = live_room.core.is_empty();
                 if retired {
                     *live = None;
                 }
                 drop(live);
                 if retired {
-                    self.unlink(&room, &slot)?;
+                    self.unlink(room, &slot)?;
                 }
                 return Ok(outcome);
             }
             drop(live);
-            self.unlink(&room, &slot)?;
-            slot = self.slot(&room)?;
+            self.unlink(room, &slot)?;
+            slot = self.slot(room)?;
         }
     }
     pub(crate) fn serve_now(&self, room: Bytes, request: &Request) -> io::Result<KeyedOutcome> {

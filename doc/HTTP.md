@@ -6,7 +6,7 @@
 
 Worker threads are scoped to `run`/`run_until`, never detached or spawned per RPC. Startup is gated: partial thread-start failure (or startup unwinding) releases/joins already-created workers before they can receive requests. Stop finishes worker-owned requests and joins workers; idle workers check within100ms, but **active body reads, writes and request destruction can postpone return indefinitely**. A receipt racing with stop is also completed. This is not socket cancellation, complete draining of tiny_http's queue, or a shutdown deadline. No transport fork or new request-deadline policy was introduced.
 
-For automatic polling and retry, use [`RendezqueueClient`](../README.md#managed-http-client). The following describes manual operation.
+For automatic polling and retry, use [`RendezqueueClient`](../README.md#one-client-either-transport). The following describes manual operation.
 
 `http::HttpClient::new(namespace, endpoint, room, timeout)` pins retained client state to a full endpoint URL **and an immutable byte room**. `HttpTransport::new(endpoint, room, timeout)` does the same for a caller-owned core. Endpoints can use a custom full Python path but cannot include a query; these clients send room in JSON with `b64=7`. It exposes `enqueue(bytes)`, `step(Mode)` and read-only `core()`. `take_received()` drains the accumulated payload elements. Check `core().generation()` separately to detect completed EMPTY. Each step emits at most one RPC; `Ok(None)` means no request was enabled. Only this exact emitted packet is used to accept the response. No redirects, environment proxies, compression, automatic retries or background scheduling are enabled. HTTPS uses certificate verification through ureq/rustls; the included listener itself serves plain HTTP.
 
@@ -21,7 +21,7 @@ worker startup/stop behavior, tests and measurement scope.
 
 ## Route and encoding
 
-`POST /`, with `Content-Type: application/json` and exactly one `Content-Length`. Transfer-Encoding/chunked requests and connection upgrades are unsupported. There is no room path suffix, alternate `/plyswap` route or default room. Naive `/tryswap` is not implemented.
+`POST /`, with `Content-Type: application/json` and exactly one `Content-Length`. Transfer-Encoding/chunked requests and connection upgrades on this listener are unsupported. The optional [WebSocket listener](WEBSOCKET.md) uses the same rooms and handles upgrades separately. There is no room path suffix, alternate `/plyswap` route or default room. Naive `/tryswap` is not implemented.
 
 Supply exactly one nonempty room in JSON `"room":"room"` or query `?room=room`. Both sources, even if equal, duplicate query keys, unknown query parameters and malformed percent escapes are rejected. Query text is strict form-decoded once (plus becomes space; escape a literal plus as `%2B`), then decoded according to the JSON `b64` bitmap. Each decoded room selects an isolated room with its own XID-indexed `OrderedServer`.
 

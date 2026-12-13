@@ -17,6 +17,7 @@ publish = false
 autotests = false
 
 [dependencies]
+tokio = { version = "1", features = ["sync"] }
 hashlink = "=0.12.2"
 rendezqueue = { path = "../.." }
 
